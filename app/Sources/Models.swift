@@ -66,6 +66,7 @@ struct RepoSource: Codable, Identifiable, Hashable {
     var iconURL: String?
     var lastRefresh: Date?
     var apps: [RepoApp]
+    var pinned: Bool? = nil
 }
 
 struct RepoApp: Codable, Identifiable, Hashable {

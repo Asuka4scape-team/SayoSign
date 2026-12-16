@@ -7,14 +7,66 @@ struct SourcesView: View {
     @State private var search = ""
     @State private var filter: UUID?
 
+    @AppStorage("sources.order") private var order: SourceOrder = .manual
+    @AppStorage("sources.apps.order") private var catalog: CatalogOrder = .original
+    @State private var managing = false
+    @State private var report = ""
+
+    private var arranged: [RepoSource] { order.arrange(state.sources) }
+
+    @MainActor private func loadSources(_ entries: [SourceBackup.Entry], restore: SourceOrder? = nil) async {
+        guard !entries.isEmpty else { return }
+        state.busy = L("Loading source")
+        defer { state.busy = nil }
+        var seen = Set<String>()
+        var selected = [UUID]()
+        var failed = [String]()
+        var added = 0
+        var skipped = 0
+        for entry in entries {
+            guard let url = SourceBackup.link(entry.url) else {
+                failed.append(entry.url)
+                continue
+            }
+            let key = url.absoluteString
+            guard seen.insert(key).inserted else { skipped += 1; continue }
+            if !state.sources.contains(where: { $0.url == key }) {
+                do {
+                    let source = try await RepoParser.fetch(url, id: UUID())
+                    if !state.sources.contains(where: { $0.url == key }) {
+                        state.sources.append(source)
+                        added += 1
+                    }
+                } catch {
+                    failed.append(entry.url)
+                    continue
+                }
+            } else { skipped += 1 }
+            if restore != nil, let i = state.sources.firstIndex(where: { $0.url == key }) {
+                state.sources[i].pinned = entry.pinned
+                selected.append(state.sources[i].id)
+            }
+        }
+        if let restore = restore, !selected.isEmpty {
+            let byID = Dictionary(uniqueKeysWithValues: state.sources.map { ($0.id, $0) })
+            let ids = Set(selected)
+            state.sources = selected.compactMap { byID[$0] } + state.sources.filter { !ids.contains($0.id) }
+            order = restore
+        }
+        state.save()
+        newURL = failed.joined(separator: "\n")
+        report = "\(L("Added")) \(added) · \(L("Skipped")) \(skipped) · \(L("Failed")) \(failed.count)"
+        if !failed.isEmpty { report += "\n" + L("Open Add source to review and retry failed links.") }
+    }
+
     var allApps: [RepoApp] {
-        let apps = state.sources.filter { filter == nil || $0.id == filter }.flatMap { $0.apps }
-        if search.isEmpty { return apps }
-        return apps.filter {
-            $0.name.localizedCaseInsensitiveContains(search)
+        let apps = arranged.filter { filter == nil || $0.id == filter }.flatMap { $0.apps }
+        let matches = apps.filter {
+            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
                 || $0.bundleID.localizedCaseInsensitiveContains(search)
                 || $0.developer.localizedCaseInsensitiveContains(search)
         }
+        return catalog.arrange(matches)
     }
 
     var body: some View {
@@ -44,9 +96,20 @@ struct SourcesView: View {
             }
             .navigationBarHidden(true)
             .hideSystemTabBar()
+            .sheet(isPresented: $managing) {
+                SourceManager(order: $order) { backup in
+                    Task { await loadSources(backup.entries, restore: backup.order) }
+                }
+            }
+            .alert(L("Sources"), isPresented: Binding(get: { !report.isEmpty }, set: { _ in report = "" })) {
+                Button(L("OK")) {}
+            } message: { Text(report) }
             .sheet(isPresented: $adding) {
                 AddSourceSheet(urlText: $newURL) { raw in
-                    Task { await state.addSource(raw) }
+                    let entries = raw.split(whereSeparator: { $0.isNewline }).map {
+                        SourceBackup.Entry(url: String($0), pinned: false)
+                    }
+                    Task { await loadSources(entries) }
                 }
             }
         }
@@ -55,18 +118,23 @@ struct SourcesView: View {
 
     private var header: some View {
         BrandHeader(compact: true, trailing: AnyView(
-            Button {
-                Haptics.light()
-                adding = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(Theme.textPrimary)
-                    .frame(width: 40, height: 40)
-                    .background(Circle().fill(Theme.surface).overlay(Circle().stroke(Theme.border, lineWidth: 0.7)))
+            HStack {
+                Button { managing = true } label: {
+                    Image(systemName: "list.bullet").frame(width: 40, height: 40)
+                }.accessibilityLabel(L("Manage sources"))
+                Button {
+                    Haptics.light()
+                    adding = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(Theme.textPrimary)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Theme.surface).overlay(Circle().stroke(Theme.border, lineWidth: 0.7)))
+                }
+                .accessibilityLabel(L("Add source"))
+                .accessibilityIdentifier("sources.add")
             }
-            .accessibilityLabel(L("Add source"))
-            .accessibilityIdentifier("sources.add")
         ))
     }
 
@@ -83,7 +151,7 @@ struct SourcesView: View {
                     }
                     .buttonStyle(PressableStyle())
 
-                    ForEach(state.sources) { source in
+                    ForEach(arranged) { source in
                         Button {
                             Haptics.selection()
                             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
@@ -91,6 +159,11 @@ struct SourcesView: View {
                             }
                         } label: {
                             sourceCard(source)
+                                .overlay(alignment: .topTrailing) {
+                                    if source.pinned == true {
+                                        Image(systemName: "pin.fill").font(.caption).padding(5)
+                                    }
+                                }
                         }
                         .buttonStyle(PressableStyle())
                         .contextMenu {
@@ -169,27 +242,39 @@ struct SourcesView: View {
     }
 
     private var appsSection: some View {
-        VStack(spacing: 12) {
+        let results = allApps
+        return VStack(spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 Text(filter == nil ? L("All apps") : (state.sources.first { $0.id == filter }?.name ?? L("Apps")))
                     .font(SayoType.display)
                     .foregroundColor(Theme.textPrimary)
                     .lineLimit(1)
                 Spacer()
-                Text("\(allApps.count)")
+                Menu {
+                    Picker(L("Sort apps"), selection: $catalog) {
+                        Text(L("Default")).tag(CatalogOrder.original)
+                        Text(L("Name") + " · A–Z").tag(CatalogOrder.az)
+                        Text(L("Name") + " · Z–A").tag(CatalogOrder.za)
+                        Text(L("Date") + " · " + L("Newest")).tag(CatalogOrder.newest)
+                        Text(L("Date") + " · " + L("Oldest")).tag(CatalogOrder.oldest)
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down").frame(width: 40, height: 40)
+                }.accessibilityLabel(L("Sort apps"))
+                Text("\(results.count)")
                     .font(SayoType.numberSmall)
                     .foregroundColor(Theme.textTertiary)
             }
             .padding(.horizontal, 2)
 
-            if allApps.isEmpty {
+            if results.isEmpty {
                 EmptyState(title: L("Nothing found"),
                            subtitle: L("Try another search or refresh your sources."),
                            symbol: "magnifyingglass")
             }
 
             LazyVStack(spacing: 10) {
-                ForEach(allApps) { app in
+                ForEach(results) { app in
                     NavigationLink(destination: RepoAppDetail(app: app)) {
                         RepoAppRow(app: app)
                     }
@@ -432,7 +517,7 @@ struct AddSourceSheet: View {
                             Text(L("Add source"))
                                 .font(SayoType.title)
                                 .foregroundColor(Theme.textPrimary)
-                            Text(L("Paste a repository link"))
+                            Text(L("Paste one repository URL per line"))
                                 .font(SayoType.caption)
                                 .foregroundColor(Theme.textSecondary)
                         }
@@ -442,11 +527,12 @@ struct AddSourceSheet: View {
                             .font(.system(size: 10, weight: .bold, design: .rounded))
                             .tracking(0.9)
                             .foregroundColor(Theme.textTertiary)
-                        TextField("https://example.com/repo.json", text: $urlText)
+                        TextEditor(text: $urlText)
+                            .frame(height: 110)
                             .font(SayoType.body)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
-                            .keyboardType(.URL)
+                            .keyboardType(.default)
                             .focused($focused)
                             .padding(13)
                             .background(
@@ -469,8 +555,8 @@ struct AddSourceSheet: View {
                         Label(L("Add"), systemImage: "plus")
                     }
                     .buttonStyle(PrimaryButtonStyle())
-                    .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .opacity(urlText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
+                    .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .opacity(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.55 : 1)
                     .animation(.easeInOut(duration: 0.2), value: urlText.isEmpty)
                     Spacer()
                 }

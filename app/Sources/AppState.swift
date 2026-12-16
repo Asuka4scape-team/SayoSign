@@ -452,7 +452,11 @@ final class AppState: ObservableObject {
                 }
             }
             for await r in group {
-                if let r = r, let i = sources.firstIndex(where: { $0.id == r.id }) { sources[i] = r }
+                if let r = r, let i = sources.firstIndex(where: { $0.id == r.id }) {
+                    var updated = r
+                    updated.pinned = sources[i].pinned
+                    sources[i] = updated
+                }
             }
         }
         save()
